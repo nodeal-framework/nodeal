@@ -1373,7 +1373,7 @@ ParsingHandler = setmetatable({
 		end)
 
 		if not ok then
-			warn("[Nodeal] ordre d'exécution non résolu : " .. tostring(order))
+			warn("[Nodeal] unresolved execution order: " .. tostring(order))
 			return
 		end
 

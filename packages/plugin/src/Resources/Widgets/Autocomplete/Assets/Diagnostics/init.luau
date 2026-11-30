@@ -161,6 +161,7 @@ function Diagnostics:analyze(source: string, target: Instance?): { Diagnostic }
 		end,
 
 		scanned = scanned,
+		source = source,
 		accessor = accessor,
 		declared = Scanner.collectDeclared(scanned.code),
 

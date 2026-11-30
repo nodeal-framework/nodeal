@@ -125,10 +125,10 @@ function Accounts.Init(self: any, widget: string)
 				dock.Enabled = false
 			end)
 			
-			print("Ouvrez cette URL : " .. session.url)
-			print("Code de vérification : " .. session.code)
+			print("Open this URL: " .. session.url)
+			print("Verification code: " .. session.code)
 		else
-			warn("Erreur d'initialisation :", session.error)
+			warn("Initialization error:", session.error)
 		end
 	end)
 	

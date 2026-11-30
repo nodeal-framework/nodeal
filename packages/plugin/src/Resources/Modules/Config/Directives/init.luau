@@ -37,9 +37,27 @@ export type Issue = {
 	module: string?,
 }
 
+export type GenerateSpec = {
+	name: string,
+	kind: string,
+	length: number?,
+	min: number?,
+	max: number?,
+	signature: string,
+}
+
+export type Generate = {
+	name: string,
+	kind: string,
+	signature: string,
+	needsValue: boolean,
+	line: number,
+}
+
 export type ScanResult = {
 	declarations: { Declaration },
 	branches: { string },
+	generates: { Generate },
 	issues: { Issue },
 }
 
@@ -47,6 +65,19 @@ export type ApplyResult = {
 	source: string?,
 	changed: boolean,
 	issues: { Issue },
+}
+
+export type GenerateResult = {
+	source: string?,
+	changed: boolean,
+	issues: { Issue },
+	values: { { line: number, name: string, value: any } },
+}
+
+type GenerateOptions = {
+	regenerateAll: boolean?,
+	cache: { [string]: any }?,
+	generator: ((spec: GenerateSpec) -> any)?,
 }
 
 --// Constants //--
@@ -62,6 +93,13 @@ local SUPPORTED_KINDS: { [string]: boolean } = {
 	number = true,
 	string = true,
 }
+
+-- Bornes des generateurs texte et numeriques. Elles evitent de produire un source
+-- demesure a cause d'une faute de frappe dans la directive.
+local DEFAULT_STRING_LENGTH = 16
+local MAX_STRING_LENGTH = 256
+local DEFAULT_NUMBER_MIN = 0
+local DEFAULT_NUMBER_MAX = 1000000
 
 local KEYWORDS: { [string]: boolean } = {
 	["and"] = true,
@@ -304,9 +342,10 @@ end
 type ParsedDeclaration = {
 	name: string,
 	annotation: string?,
-	literal: string,
-	literalStart: number,
-	literalStop: number,
+	literal: string?,
+	literalStart: number?,
+	literalStop: number?,
+	insertAt: number?,
 }
 
 -- Les positions du litteral sont conservees : une valeur modifiee dans l'arbre doit
@@ -320,6 +359,34 @@ local function parseDeclaration(code: string): ParsedDeclaration?
 	end
 
 	if not name then
+		-- `#generate` accepte une declaration sans initialiseur : c'est le signal
+		-- qu'aucune valeur n'a encore ete produite.
+		local typedName, typedAnnotation = code:match("^%s*local%s+([%w_]+)%s*:%s*([%w_%.]+)%s*$")
+
+		if typedName then
+			local trimmed = code:match("^(.-)%s*$") or code
+
+			return {
+				name = typedName,
+				annotation = typedAnnotation,
+				literal = nil,
+				insertAt = #trimmed + 1,
+			}
+		end
+
+		local bareName = code:match("^%s*local%s+([%w_]+)%s*$")
+
+		if bareName then
+			local trimmed = code:match("^(.-)%s*$") or code
+
+			return {
+				name = bareName,
+				annotation = nil,
+				literal = nil,
+				insertAt = #trimmed + 1,
+			}
+		end
+
 		return nil
 	end
 
@@ -342,11 +409,240 @@ local function configLine(line: string): (ParsedDeclaration?, string?, string?)
 	return parseDeclaration(declaration), rawKey, trailing
 end
 
+local function generateLine(line: string): (ParsedDeclaration?, string?)
+	local declaration, rest = line:match("^(.-)%-%-%s*#generate%s*(.-)%s*$")
+
+	if not declaration then
+		return nil, nil
+	end
+
+	-- Ce qui suit un second `--` reste un commentaire libre, pas un argument.
+	local comment = rest:find("%-%-")
+
+	if comment then
+		rest = trim(rest:sub(1, comment - 1))
+	end
+
+	return parseDeclaration(declaration), rest
+end
+
+local function splitSpecArgs(inner: string): ({ number }?, string?)
+	local args: { number } = {}
+	local start = 1
+
+	if trim(inner) == "" then
+		return args, nil
+	end
+
+	for index = 1, #inner do
+		if inner:sub(index, index) ~= "," then
+			continue
+		end
+
+		local raw = trim(inner:sub(start, index - 1))
+
+		if raw == "" then
+			return nil, "Empty argument in generator."
+		end
+
+		local value = tonumber(raw)
+
+		if value == nil or value ~= value or value == math.huge or value == -math.huge then
+			return nil, `'{raw}' is not a valid number.`
+		end
+
+		table.insert(args, value)
+		start = index + 1
+	end
+
+	local raw = trim(inner:sub(start))
+
+	if raw == "" then
+		return nil, "Empty argument in generator."
+	end
+
+	local value = tonumber(raw)
+
+	if value == nil or value ~= value or value == math.huge or value == -math.huge then
+		return nil, `'{raw}' is not a valid number.`
+	end
+
+	table.insert(args, value)
+
+	return args, nil
+end
+
+type GenerateInfo = {
+	spec: GenerateSpec,
+	kind: string,
+	needsValue: boolean,
+	annotation: string?,
+	literal: string?,
+	literalStart: number?,
+	literalStop: number?,
+	insertAt: number?,
+}
+
+local function parseGenerateSpec(text: string): (GenerateSpec?, string?)
+	if text == "" then
+		return nil, "A generator is required after #generate."
+	end
+
+	local name, rest = text:match("^([%a_][%w_]*)(.*)$")
+
+	if not name then
+		return nil, `'{text}' is not a valid generator.`
+	end
+
+	name = name:lower()
+	rest = trim(rest)
+
+	local args: { number } = {}
+
+	if rest ~= "" then
+		local inner = rest:match("^%((.*)%)$")
+
+		if not inner then
+			return nil, "Generator arguments must be enclosed in parentheses."
+		end
+
+		local parsed, err = splitSpecArgs(inner)
+
+		if not parsed then
+			return nil, err
+		end
+
+		args = parsed
+	end
+
+	if name == "uuid" then
+		if #args > 0 then
+			return nil, "uuid does not accept any arguments."
+		end
+
+		return {
+			name = name,
+			kind = "string",
+			signature = "uuid",
+		}, nil
+	end
+
+	if name == "string" then
+		local length = DEFAULT_STRING_LENGTH
+
+		if #args == 1 then
+			length = args[1]
+		elseif #args > 1 then
+			return nil, "string accepts at most one length."
+		end
+
+		if length < 1 or length > MAX_STRING_LENGTH or length ~= math.floor(length) then
+			return nil, `Length must be an integer between 1 and {MAX_STRING_LENGTH}.`
+		end
+
+		return {
+			name = name,
+			kind = "string",
+			length = length,
+			signature = `string({length})`,
+		}, nil
+	end
+
+	if name == "number" then
+		local min, max = DEFAULT_NUMBER_MIN, DEFAULT_NUMBER_MAX
+
+		if #args == 2 then
+			min, max = args[1], args[2]
+		elseif #args ~= 0 then
+			return nil, "number accepts zero or two arguments."
+		end
+
+		if min > max then
+			return nil, "Minimum must be less than or equal to maximum."
+		end
+
+		if min ~= math.floor(min) or max ~= math.floor(max) then
+			return nil, "number generates integers: bounds must be integers."
+		end
+
+		return {
+			name = name,
+			kind = "number",
+			min = min,
+			max = max,
+			signature = `number({min}, {max})`,
+		}, nil
+	end
+
+	if name == "boolean" then
+		if #args > 0 then
+			return nil, "boolean does not accept any arguments."
+		end
+
+		return {
+			name = name,
+			kind = "boolean",
+			signature = "boolean",
+		}, nil
+	end
+
+	return nil, `Unknown generator: '{name}'.`
+end
+
+local function inspectGenerate(parsed: ParsedDeclaration, spec: GenerateSpec): (GenerateInfo?, string?, string?)
+	local kind = spec.kind
+
+	if parsed.annotation then
+		if not SUPPORTED_KINDS[parsed.annotation] then
+			return nil, "Nodeal.GenerateUnsupportedType", `Type '{parsed.annotation}' is not supported for '{parsed.name}': use boolean, number or string.`
+		end
+
+		if parsed.annotation ~= kind then
+			return nil, "Nodeal.GenerateTypeMismatch", `'{parsed.name}' is annotated {parsed.annotation} but #generate produces a {kind}.`
+		end
+	end
+
+	local literal = parsed.literal
+	local needsValue = literal == nil or trim(literal) == ""
+
+	if not needsValue then
+		local value, literalKind = parseLiteral(literal)
+
+		if literalKind == nil then
+			return nil, "Nodeal.GenerateLiteral", `'{trim(literal)}' is not a literal value: #generate cannot replace it.`
+		end
+
+		if literalKind ~= kind then
+			return nil, "Nodeal.GenerateTypeMismatch", `'{parsed.name}' must be a {kind} but its value is a {literalKind}.`
+		end
+
+		if kind == "string" and value == "" then
+			needsValue = true
+		end
+	end
+
+	return {
+		spec = spec,
+		kind = kind,
+		needsValue = needsValue,
+		annotation = parsed.annotation,
+		literal = literal,
+		literalStart = parsed.literalStart,
+		literalStop = parsed.literalStop,
+		insertAt = parsed.insertAt,
+	}, nil, nil
+end
+
 local function readDeclaration(parsed: ParsedDeclaration, rawKey: string, lineIndex: number, result: ScanResult): ()
+	if parsed.literal == nil then
+		issue(result.issues, "Nodeal.ConfigDeclaration", "Error", lineIndex, "A #config directive must follow a local declaration with a literal value.")
+		return
+	end
+
 	local value, literalKind = parseLiteral(parsed.literal)
 
 	if literalKind == nil then
-		issue(result.issues, "Nodeal.ConfigDeclaration", "Error", lineIndex, `'{trim(parsed.literal)}' n'est pas une valeur litterale : la configuration a besoin d'un defaut restaurable.`)
+		issue(result.issues, "Nodeal.ConfigDeclaration", "Error", lineIndex, `'{trim(parsed.literal)}' is not a literal value: configuration needs a restorable default.`)
 		return
 	end
 
@@ -357,7 +653,7 @@ local function readDeclaration(parsed: ParsedDeclaration, rawKey: string, lineIn
 	end
 
 	if not key:match("^[%a_][%w_]*$") then
-		issue(result.issues, "Nodeal.ConfigDeclaration", "Error", lineIndex, `'{key}' n'est pas un nom de configuration valide.`)
+		issue(result.issues, "Nodeal.ConfigDeclaration", "Error", lineIndex, `'{key}' is not a valid configuration name.`)
 		return
 	end
 
@@ -365,12 +661,12 @@ local function readDeclaration(parsed: ParsedDeclaration, rawKey: string, lineIn
 
 	if parsed.annotation then
 		if not SUPPORTED_KINDS[parsed.annotation] then
-			issue(result.issues, "Nodeal.ConfigUnsupportedType", "Error", lineIndex, `Type '{parsed.annotation}' non supporte pour '{key}' : utilise boolean, number ou string.`)
+			issue(result.issues, "Nodeal.ConfigUnsupportedType", "Error", lineIndex, `Type '{parsed.annotation}' is not supported for '{key}': use boolean, number or string.`)
 			return
 		end
 
 		if parsed.annotation ~= literalKind then
-			issue(result.issues, "Nodeal.ConfigTypeMismatch", "Error", lineIndex, `'{key}' est annote {parsed.annotation} mais son defaut est un {literalKind}.`)
+			issue(result.issues, "Nodeal.ConfigTypeMismatch", "Error", lineIndex, `'{key}' is annotated {parsed.annotation} but its default is a {literalKind}.`)
 			return
 		end
 
@@ -393,7 +689,7 @@ end
 
 local function readCondition(expression: string, lineIndex: number, result: ScanResult): ()
 	if trim(expression) == "" then
-		issue(result.issues, "Nodeal.ConfigCondition", "Error", lineIndex, "Condition vide.")
+		issue(result.issues, "Nodeal.ConfigCondition", "Error", lineIndex, "Empty condition.")
 		return
 	end
 
@@ -414,6 +710,7 @@ function Directives.scan(source: string): ScanResult
 	local result: ScanResult = {
 		declarations = {},
 		branches = {},
+		generates = {},
 		issues = {},
 	}
 
@@ -422,7 +719,15 @@ function Directives.scan(source: string): ScanResult
 	end
 
 	-- Passe rapide : la quasi-totalite des modules n'a aucune directive.
-	if not (source:find("#if", 1, true) or source:find("#else", 1, true) or source:find("#endif", 1, true) or source:find("#config", 1, true)) then
+	if
+		not (
+			source:find("#if", 1, true)
+			or source:find("#else", 1, true)
+			or source:find("#endif", 1, true)
+			or source:find("#config", 1, true)
+			or source:find("#generate", 1, true)
+		)
+	then
 		return result
 	end
 
@@ -477,24 +782,87 @@ function Directives.scan(source: string): ScanResult
 			table.insert(result.branches, trim(code))
 		end
 
-		if code:find("#config", 1, true) then
-			-- Le texte apres la cle est soit vide, soit un commentaire de ligne ou de bloc.
-			-- Sans ce decoupage, ajouter une explication apres la cle faisait disparaitre la
-			-- declaration sans le moindre message.
-			local parsed, rawKey, trailing = configLine(code)
+		local hasConfig = code:find("#config", 1, true) ~= nil
+		local hasGenerate = code:find("#generate", 1, true) ~= nil
 
-			if rawKey then
-				if trailing and (trailing:match("^%s*$") or trailing:match("^%s*%-%-")) then
-					if parsed then
-						readDeclaration(parsed, rawKey, lineIndex, result)
-					else
-						issue(result.issues, "Nodeal.ConfigDeclaration", "Error", lineIndex, "Une directive #config doit suivre une declaration locale avec une valeur litterale.")
-					end
+		if hasConfig and hasGenerate then
+			issue(result.issues, "Nodeal.ConfigDeclaration", "Error", lineIndex, "Use #config or #generate on a line, not both.")
+		else
+			if hasGenerate then
+				local parsed, specText = generateLine(code)
+
+				if not parsed then
+					issue(result.issues, "Nodeal.GenerateDeclaration", "Error", lineIndex, "A #generate directive must follow a local declaration.")
 				else
-					issue(result.issues, "Nodeal.ConfigDeclaration", "Error", lineIndex, "La directive #config doit finir la ligne ou etre suivie d'un commentaire.")
+					local spec, specError = parseGenerateSpec(specText)
+
+					if not spec then
+						issue(result.issues, "Nodeal.GenerateSpec", "Error", lineIndex, specError)
+					else
+						local info, errorCode, errorMessage = inspectGenerate(parsed, spec)
+
+						if not info then
+							issue(result.issues, errorCode, "Error", lineIndex, errorMessage)
+						else
+							table.insert(result.generates, {
+								name = parsed.name,
+								kind = info.kind,
+								signature = spec.signature,
+								needsValue = info.needsValue,
+								line = lineIndex,
+							})
+						end
+					end
+				end
+			end
+
+			if hasConfig then
+				-- Le texte apres la cle est soit vide, soit un commentaire de ligne ou de bloc.
+				-- Sans ce decoupage, ajouter une explication apres la cle faisait disparaitre la
+				-- declaration sans le moindre message.
+				local parsed, rawKey, trailing = configLine(code)
+
+				if rawKey then
+					if trailing and (trailing:match("^%s*$") or trailing:match("^%s*%-%-")) then
+						if parsed then
+							readDeclaration(parsed, rawKey, lineIndex, result)
+						else
+							issue(result.issues, "Nodeal.ConfigDeclaration", "Error", lineIndex, "A #config directive must follow a local declaration with a literal value.")
+						end
+					else
+						issue(result.issues, "Nodeal.ConfigDeclaration", "Error", lineIndex, "The #config directive must end the line or be followed by a comment.")
+					end
 				end
 			end
 		end
+	end
+
+	-- Une valeur #generate vit uniquement dans le source : elle ne peut pas alimenter une
+	-- condition. On retire la declaration inferee pour ne pas creer d'attribut en double.
+	if #result.generates > 0 then
+		local generated: { [string]: boolean } = {}
+
+		for _, entry in result.generates do
+			generated[entry.name] = true
+		end
+
+		local kept: { Declaration } = {}
+
+		for _, declaration in result.declarations do
+			if declaration.origin == "condition" and generated[declaration.key] then
+				issue(
+					result.issues,
+					"Nodeal.GenerateCondition",
+					"Error",
+					declaration.line or 1,
+					`'{declaration.key}' is a #generate value: it cannot be used in a condition.`
+				)
+			else
+				table.insert(kept, declaration)
+			end
+		end
+
+		result.declarations = kept
 	end
 
 	return result
@@ -585,7 +953,7 @@ local function compare(left: any, operator: string, right: any): (boolean?, stri
 	end
 
 	if type(left) ~= "number" or type(right) ~= "number" then
-		return nil, `'{operator}' demande deux nombres.`
+		return nil, `'{operator}' requires two numbers.`
 	end
 
 	if operator == "<" then
@@ -609,7 +977,7 @@ local function evaluate(expression: string, values: Values): (boolean?, string?)
 	local tokens = tokenize(expression)
 
 	if not tokens or #tokens == 0 then
-		return nil, "Condition illisible."
+		return nil, "Unreadable condition."
 	end
 
 	local cursor = 1
@@ -640,7 +1008,7 @@ local function evaluate(expression: string, values: Values): (boolean?, string?)
 			local value = values[token.value]
 
 			if value == nil then
-				failure = `'{token.value}' n'est declare dans aucune configuration.`
+				failure = `'{token.value}' is not declared in any configuration.`
 				return nil
 			end
 
@@ -652,7 +1020,7 @@ local function evaluate(expression: string, values: Values): (boolean?, string?)
 			local value = parseExpression()
 
 			if peek() ~= ")" then
-				failure = "Parenthese non fermee."
+				failure = "Unclosed parenthesis."
 				return nil
 			end
 
@@ -660,7 +1028,7 @@ local function evaluate(expression: string, values: Values): (boolean?, string?)
 			return value
 		end
 
-		failure = `'{tostring(token.value or token.kind)}' n'est pas une valeur constante.`
+		failure = `'{tostring(token.value or token.kind)}' is not a constant value.`
 		return nil
 	end
 
@@ -704,7 +1072,7 @@ local function evaluate(expression: string, values: Values): (boolean?, string?)
 			end
 
 			if type(value) ~= "boolean" then
-				failure = "'not' demande un booleen."
+				failure = "'not' requires a boolean."
 				return nil
 			end
 
@@ -726,7 +1094,7 @@ local function evaluate(expression: string, values: Values): (boolean?, string?)
 			end
 
 			if type(value) ~= "boolean" or type(right) ~= "boolean" then
-				failure = "'and' demande deux booleens."
+				failure = "'and' requires two booleans."
 				return nil
 			end
 
@@ -748,7 +1116,7 @@ local function evaluate(expression: string, values: Values): (boolean?, string?)
 			end
 
 			if type(value) ~= "boolean" or type(right) ~= "boolean" then
-				failure = "'or' demande deux booleens."
+				failure = "'or' requires two booleans."
 				return nil
 			end
 
@@ -765,11 +1133,11 @@ local function evaluate(expression: string, values: Values): (boolean?, string?)
 	end
 
 	if cursor <= #tokens then
-		return nil, "Condition mal terminee."
+		return nil, "Condition is malformed."
 	end
 
 	if type(value) ~= "boolean" then
-		return nil, "Une condition doit valoir true ou false."
+		return nil, "A condition must evaluate to true or false."
 	end
 
 	return value
@@ -840,7 +1208,7 @@ function Directives.hasMarkers(source: string): boolean
 end
 
 -- Le style de guillemet du source est conserve quand il est simple. Une valeur qui
--- contient le guillemet courant est echappee pour rester un litteral valide.
+-- contient le guillemet courant est echappee pour rester un litteral.
 local function quoteString(value: string, style: string?): string
 	local quote = style
 
@@ -890,6 +1258,10 @@ local function rewriteValue(line: string, values: Values, preserve: { [string]: 
 	end
 
 	if not (trailing:match("^%s*$") or trailing:match("^%s*%-%-")) then
+		return nil, false
+	end
+
+	if parsed.literal == nil then
 		return nil, false
 	end
 
@@ -1023,7 +1395,7 @@ function Directives.apply(source: string, values: Values, preserve: { [string]: 
 					local value, err = evaluate(rest, values)
 
 					if value == nil then
-						issue(result.issues, "Nodeal.ConfigCondition", "Error", index, err or "Condition invalide.")
+						issue(result.issues, "Nodeal.ConfigCondition", "Error", index, err or "Invalid condition.")
 						broken = true
 					else
 						satisfied = value
@@ -1045,7 +1417,7 @@ function Directives.apply(source: string, values: Values, preserve: { [string]: 
 				local current = stack[#stack]
 
 				if not current then
-					issue(result.issues, "Nodeal.StrayDirective", "Error", index, `#{name} sans #if.`)
+					issue(result.issues, "Nodeal.StrayDirective", "Error", index, `#{name} without #if.`)
 					broken = true
 					table.insert(output, raw)
 					continue
@@ -1060,7 +1432,7 @@ function Directives.apply(source: string, values: Values, preserve: { [string]: 
 						local value, err = evaluate(rest, values)
 
 						if value == nil then
-							issue(result.issues, "Nodeal.ConfigCondition", "Error", index, err or "Condition invalide.")
+							issue(result.issues, "Nodeal.ConfigCondition", "Error", index, err or "Invalid condition.")
 							broken = true
 						else
 							satisfied = value
@@ -1077,7 +1449,7 @@ function Directives.apply(source: string, values: Values, preserve: { [string]: 
 
 			if name == "endif" then
 				if #stack == 0 then
-					issue(result.issues, "Nodeal.StrayDirective", "Error", index, "#endif sans #if.")
+					issue(result.issues, "Nodeal.StrayDirective", "Error", index, "#endif without #if.")
 					broken = true
 					table.insert(output, raw)
 					continue
@@ -1112,7 +1484,7 @@ function Directives.apply(source: string, values: Values, preserve: { [string]: 
 	end
 
 	if #stack > 0 then
-		issue(result.issues, "Nodeal.UnclosedDirective", "Error", #lines, "#if sans #endif.")
+		issue(result.issues, "Nodeal.UnclosedDirective", "Error", #lines, "#if without #endif.")
 		broken = true
 	end
 
@@ -1120,6 +1492,166 @@ function Directives.apply(source: string, values: Values, preserve: { [string]: 
 	if broken then
 		result.changed = false
 		return result
+	end
+
+	result.changed = changed
+	result.source = changed and joinLines(output, endings) or nil
+
+	return result
+end
+
+-- Remplit les declarations #generate. Une passe normale ne touche qu'aux valeurs
+-- absentes ; `regenerateAll` est reserve au parsing initial, ou chaque session repart
+-- avec une nouvelle valeur. Le cache garde la meme valeur si l'edition du document
+-- doit etre retentee (Version mismatch), sinon deux essais produiraient deux valeurs.
+function Directives.generate(source: string, options: GenerateOptions?): GenerateResult
+	local result: GenerateResult = {
+		source = nil,
+		changed = false,
+		issues = {},
+		values = {},
+	}
+
+	if type(source) ~= "string" or source == "" then
+		return result
+	end
+
+	if not source:find("#generate", 1, true) then
+		return result
+	end
+
+	options = options or {}
+
+	local regenerateAll = options.regenerateAll == true
+	local cache = options.cache
+	local generator = options.generator
+	local lines, endings = splitLines(source)
+	local output: { string } = {}
+	local changed = false
+	local region: string? = nil
+
+	for index, raw in ipairs(lines) do
+		local indent, body = raw:match("^(%s*)(.*)$")
+
+		indent = indent or ""
+		body = body or raw
+
+		local code = logical(body)
+
+		-- Un commentaire de bloc ou une longue chaine est du texte : rien dedans n'est lu.
+		if region then
+			if code:find("]" .. region .. "]", 1, true) then
+				region = nil
+			end
+
+			table.insert(output, raw)
+			continue
+		end
+
+		region = regionLevel(code)
+
+		if region then
+			table.insert(output, raw)
+			continue
+		end
+
+		-- Une ligne qui porte les deux directives est invalide : le scan le signale, et
+		-- la passe de generation ne doit pas choisir laquelle des deux reecrire.
+		if code:find("#config", 1, true) then
+			table.insert(output, raw)
+			continue
+		end
+
+		local parsed, specText = generateLine(code)
+
+		if not parsed then
+			table.insert(output, raw)
+			continue
+		end
+
+		local spec, specError = parseGenerateSpec(specText)
+
+		if not spec then
+			issue(result.issues, "Nodeal.GenerateSpec", "Error", index, specError)
+			table.insert(output, raw)
+			continue
+		end
+
+		local info, errorCode, errorMessage = inspectGenerate(parsed, spec)
+
+		if not info then
+			issue(result.issues, errorCode, "Error", index, errorMessage)
+			table.insert(output, raw)
+			continue
+		end
+
+		if not regenerateAll and not info.needsValue then
+			table.insert(output, raw)
+			continue
+		end
+
+		if not generator then
+			issue(result.issues, "Nodeal.GenerateMissing", "Error", index, "No generator is available.")
+			table.insert(output, raw)
+			continue
+		end
+
+		local key = `{index}:{parsed.name}:{spec.signature}`
+		local value = cache and cache[key]
+
+		if value == nil then
+			local ok, generated = pcall(generator, spec)
+
+			if not ok then
+				issue(result.issues, "Nodeal.GenerateValue", "Error", index, `The generator failed: {tostring(generated)}`)
+				table.insert(output, raw)
+				continue
+			end
+
+			value = generated
+
+			if cache then
+				cache[key] = value
+			end
+		end
+
+		local written = serialize(value, info.kind, info.literal or "")
+
+		if not written then
+			issue(result.issues, "Nodeal.GenerateValue", "Error", index, `The generator did not produce a valid {info.kind}.`)
+			table.insert(output, raw)
+			continue
+		end
+
+		local replacement: string
+
+		if info.literalStart and info.literalStop then
+			replacement = code:sub(1, info.literalStart - 1) .. written .. code:sub(info.literalStop)
+		elseif info.insertAt then
+			replacement = code:sub(1, info.insertAt - 1) .. " = " .. written .. code:sub(info.insertAt)
+		else
+			table.insert(output, raw)
+			continue
+		end
+
+		-- Le generateur peut produire exactement la valeur deja presente (un booleen,
+		-- par exemple) : dans ce cas il n'y a rien a ecrire.
+		if replacement == code then
+			table.insert(output, raw)
+			continue
+		end
+
+		if isMarked(body) then
+			replacement = mark(replacement)
+		end
+
+		table.insert(output, indent .. replacement)
+		table.insert(result.values, {
+			line = index,
+			name = parsed.name,
+			value = value,
+		})
+		changed = true
 	end
 
 	result.changed = changed

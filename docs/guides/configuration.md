@@ -74,7 +74,7 @@ Nodeal modules can declare values that live outside the source. The plugin owns 
         * `Debug` *(attribute)* = `false`
         * `MaxRequests` *(attribute)* = `20`
 
-A key used by more than one module, or only inferred from a condition, is an attribute directly on `Configurations`. A key declared with `#config` and used by a single module is an attribute on that module's `Configuration`.
+A key used by more than one module is an attribute directly on `Configurations`. A key used by a single module, whether it comes from `#config` or only from a condition, is an attribute on that module's `Configuration`. The two declaration kinds therefore share the same instance and the same lifecycle.
 
 The tree is exclusive to Nodeal. Before the initial indexing pass completes, nothing is removed, so a slow index can never delete a value before it has been read. After that pass, every parse reconciles the tree: a key that is no longer declared is deleted, and a new key is created with its source default. Nothing here is replicated, because conditions are resolved by the editor plugin and never read at runtime.
 
@@ -96,27 +96,28 @@ The annotation decides the attribute type:
 
 Any other annotation is rejected when the module is indexed, and the key is not created until it uses one of these three types.
 
-Without an annotation the key is always a string attribute, so it can hold anything; the literal is stored as text. A flag used in a bare condition (`--#if Debug`) must therefore be annotated `boolean`, otherwise the condition compares a string. The optional token after `#config` renames the key, which is useful when the variable name is not the name you want in the Explorer. A trailing `--` comment after the key is allowed, so the declaration can stay self-documenting. The key itself must be a valid attribute name; a malformed `#config` line is reported in the Output window and does not declare a key.
+Without an annotation the key is always a string attribute, so it can hold anything; the literal is stored as text. A flag used in a bare condition (`--#if Debug`) must therefore be annotated `boolean`, otherwise the condition compares a string. The optional token after `#config` renames the key, which is useful when the variable name is not the name you want in the Explorer. A trailing `--` comment after the key is allowed, so the declaration can stay self-documenting. The key itself must be a valid attribute name; a malformed `#config` line is reported by Studio's script analysis, with the offending line underlined, and does not declare a key.
 
 The local itself is only a declaration read by the plugin. Branching comes from the commented blocks, never from reading the local at runtime.
 
 Keys referenced in a build condition are created automatically, with their type and default inferred from the first literal comparison:
 
 ```lua
---#if Target == "Server"   -- Configurations/Target     = "Server"
---#if Debug                -- Configurations/Debug      = false
---#if MaxRequests > 10     -- Configurations/MaxRequests = 10
+--#if Target == "Server"   -- Configurations/InventoryService/Target     = "Server"
+--#if Debug                -- Configurations/InventoryService/Debug      = false
+--#if MaxRequests > 10     -- Configurations/InventoryService/MaxRequests = 10
 ```
 
-A `#config` declaration always wins over the inferred version of the same key.
+They follow the same placement rules as `#config`: a key used only by this module lives in its folder, while a key read by another module is moved to `Configurations`. A `#config` declaration always wins over the inferred version of the same key.
 
 ### Lifecycle
 
-* A missing key becomes an attribute, created with the default written in the source. Deleting an attribute recreates it from the literal currently in the source on the next pass.
-* The attribute and the `#config` literal are two views of the same value. Editing a literal while the plugin is running updates the attribute; changing the attribute rewrites every literal of that key. On startup, an existing attribute is authoritative and differing literals are realigned to it. Values inferred from a condition (`--#if Max > 10`) are not values: changing the comparison re-evaluates the branches without touching the attribute.
+* A missing key becomes an attribute, created with the default written in the source. Deleting an attribute recreates it from the literal currently in the source on the next pass. Deleting the whole `Configurations` tree is recovered on the next parse, even if the module source itself did not change.
+* While a game session is running, the tree and the source are left untouched. An edit made during play is queued and reconciled as soon as play stops.
+* The attribute and the `#config` literal are two views of the same value. Editing a literal while the plugin is running updates the attribute; changing the attribute rewrites every literal of that key. On startup, an existing attribute is authoritative and differing literals are realigned to it. A key inferred from a condition (`--#if Max > 10`) is a real configuration value too, but changing the comparison only re-evaluates the branches; it never overwrites the attribute.
 * Changing an attribute rewrites the literal of every `#config` declaration of that key. Only the literal changes: indentation, spacing, tabs and the comment after the key stay exactly where they were. Modules open in the script editor are updated through a targeted `ScriptEditorService` edit, so the editor buffer follows the attribute without replacing the whole document. A declaration being edited in the source is preserved for that pass; only its other copies are rewritten.
 * When a key disappears from the source, its attribute is removed on the next pass. This is safe because nobody else is supposed to write in `Configurations`.
-* A key used by several modules, or only inferred from a condition, lives on `Configurations` itself. The value is moved rather than recreated, so it survives the move.
+* A key used by several modules lives on `Configurations` itself. The value is moved rather than recreated, so it survives the move.
 * Removals run inside a `ChangeHistoryService` transaction, so one undo restores the batch.
 * `ValueBase` children left by older versions are removed once the tree is reconciled, since keys now live in attributes.
 
@@ -152,6 +153,40 @@ The marker is the only state stored for the branches. There is no module metadat
 * A project without any directive creates no instance at all.
 
 Directives are only read from Nodeal modules (a module that returns `__(...)`), and only outside comments and long strings, so an example inside a doc comment is inert.
+
+### Generated values
+
+`#generate` fills a source literal with a fresh value each time Studio starts. The value lives only in the source: no attribute is created, and it cannot be used in a `#if` condition.
+
+```lua
+local SESSION_ID: string --#generate uuid
+local SALT: string = "" --#generate string(24)
+local SEED: number --#generate number(1, 1000000)
+local FLAG: boolean --#generate boolean
+```
+
+| Generator | Result |
+| :--- | :--- |
+| `uuid` | A UUID produced by `HttpService:GenerateGUID`. |
+| `string` / `string(n)` | A random alphanumeric string; default length is 16, maximum is 256. |
+| `number` / `number(min, max)` | A random integer; the default range is `0` to `1000000`. Both bounds must be integers. |
+| `boolean` | `true` or `false`. |
+
+The annotation is optional, but when present it must match the generator type. An existing literal must be a simple literal (`true`, `false`, a number or a quoted string); an expression is never overwritten. For a text generator, `= ""` is treated as missing; for a number or boolean, omit the initializer entirely.
+
+```lua
+local USER_ID = "unset" --#generate string(12)   -- reused as-is during the session
+local API_KEY: string --#generate uuid           -- filled on the next pass
+```
+
+* Every generated literal receives a new value when the initial indexing pass completes, at Studio startup.
+* The value stays stable for the rest of the session. Only a missing or empty literal is filled by a later pass.
+* Delete the literal (or set it to `""` for a string) to force a new value during the session.
+* Lines in an inactive branch keep their `--|` marker and are still generated.
+* Indentation, tabs, quote style and trailing comments are preserved, as are CRLF and mixed line endings.
+* `#config` and `#generate` cannot appear on the same line.
+* Nothing is written while the game is running; directives are only read from Nodeal modules.
+* A malformed generator is reported by Studio's script analysis, with the offending line underlined.
 
 ---
 
