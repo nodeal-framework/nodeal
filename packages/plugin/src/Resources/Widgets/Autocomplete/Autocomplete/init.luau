@@ -110,6 +110,7 @@ local class
 
 -- Modules --
 local utils = require(Resources.Modules.Utils)
+local Config = require(Resources.Modules.Config)
 
 local PathParser = require(assets.PathParser)
 local ParsingHandler = require(assets.ParsingHandler)
@@ -1966,6 +1967,7 @@ EnqueueIndex = function(module: ModuleScript, isPriority: boolean?)
 
 				if not indexReady then
 					indexReady = true
+					Config.settle()
 
 					if diagnostics then
 						diagnostics:refresh()
@@ -2077,6 +2079,10 @@ Index = function(module: ModuleScript): boolean
 			module:SetAttribute("ContentHeader", nil)
 			module:SetAttribute("ContentPayload", nil)
 
+			-- On ne touche pas aux configurations : un module momentanement illisible
+			-- (frappe en cours) ne doit pas effacer ses cles. La suppression de l'instance,
+			-- elle, passe par DescendantRemoving.
+
 			ModuleTypesCaches[module] = nil
 			ModuleServiceCaches[module] = nil
 			ModuleModulesCaches[module] = nil
@@ -2087,6 +2093,13 @@ Index = function(module: ModuleScript): boolean
 			autoComplete.ModulesCompletions[module.Name] = nil
 			return
 		end
+
+		--// Build Directives //--
+		-- Les declarations du source pilotent l'arbre de configuration. Le scanner est
+		-- interne a Config : l'appelant ne fournit que le source deja lu.
+		pcall(function()
+			Config.observe(module, source)
+		end)
 
 		--// Caching //--
 		local cache_builtin = {}
@@ -2460,6 +2473,7 @@ local function RegisterRoot(root: Instance, deferEnqueuing: boolean?)
 			RegisterDecorator.ClearCalls(instance)
 			ParsingHandler.ClearModuleDecorators(instance)
 			TypeResolver.ClearExtensions(instance)
+			Config.forget(instance)
 
 			for _, map in MissingDecoratorsMap do
 				map[instance] = nil
@@ -2582,6 +2596,7 @@ function autoComplete.Init(self: any, widget: string)
 	-- des maintenant. Sinon ils restent muets jusqu'a la fin du vidage initial.
 	if not queueActive then
 		indexReady = true
+		Config.settle()
 	end
 
 	diagnostics = Diagnostics.new({
